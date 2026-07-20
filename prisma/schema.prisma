@@ -1,0 +1,407 @@
+// Maxpertise — Phase 1 data model
+// Scope: identity/tenancy, integrations, detection-to-incident pipeline, audit.
+// Follows the ADR posted on MAX-4 (issue 3ed1dc5c-9a98-4e2e-8f99-68c2e64c1278):
+// every tenant-scoped table carries tenant_id/created_at/updated_at/created_by/version,
+// and AuditEvent is append-only (no updated_at/version).
+//
+// tenant_id on child tables below == workspace_id (see ADR §1): most day-to-day
+// tenant scoping happens at the Workspace level, not the Organization level.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// Identity & tenancy
+// ---------------------------------------------------------------------------
+
+model User {
+  id                 String   @id @default(uuid()) @db.Uuid
+  email              String   @unique
+  passwordHash       String   @map("password_hash")
+  displayName        String   @map("display_name")
+  // Workspace a new session is scoped to when a login doesn't specify one.
+  // Phase 1 does not implement cross-workspace switching within a session;
+  // a user with memberships in multiple workspaces would need that as a
+  // Phase 2 follow-up (tracked as a known gap, not silently unsupported).
+  defaultWorkspaceId String?  @map("default_workspace_id") @db.Uuid
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @updatedAt @map("updated_at")
+
+  memberships Membership[]
+  sessions    Session[]
+
+  @@map("users")
+}
+
+model Session {
+  id          String     @id @default(uuid()) @db.Uuid
+  userId      String     @map("user_id") @db.Uuid
+  user        User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // Active workspace this session is scoped to; selects the SecurityContext.tenantId.
+  workspaceId String?    @map("workspace_id") @db.Uuid
+  workspace   Workspace? @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+  tokenHash   String     @unique @map("token_hash")
+  expiresAt   DateTime   @map("expires_at")
+  createdAt   DateTime   @default(now()) @map("created_at")
+  revokedAt   DateTime?  @map("revoked_at")
+
+  @@index([userId])
+  @@map("sessions")
+}
+
+model Organization {
+  id              String   @id @default(uuid()) @db.Uuid
+  name            String
+  residencyRegion String   @default("us") @map("residency_region")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+  createdBy       String?  @map("created_by") @db.Uuid
+  version         Int      @default(1)
+
+  workspaces Workspace[]
+
+  @@map("organizations")
+}
+
+model Workspace {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @map("organization_id") @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String
+  slug           String       @unique
+  createdAt      DateTime     @default(now()) @map("created_at")
+  updatedAt      DateTime     @updatedAt @map("updated_at")
+  createdBy      String?      @map("created_by") @db.Uuid
+  version        Int          @default(1)
+
+  memberships  Membership[]
+  roles        Role[]
+  integrations Integration[]
+  rules        Rule[]
+  incidents    Incident[]
+  auditEvents  AuditEvent[]
+  sessions     Session[]
+
+  @@index([organizationId])
+  @@map("workspaces")
+}
+
+// The 7 PRD §3 roles are seeded per workspace as isSystem=true rows; an org
+// may additionally define custom roles. Deny-by-default: absence of a
+// permission in `permissions[]` means denied — there is no implicit
+// admin-role bypass anywhere in the data-access layer.
+model Role {
+  id          String    @id @default(uuid()) @db.Uuid
+  tenantId    String    @map("tenant_id") @db.Uuid
+  workspace   Workspace @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  key         String // e.g. "org_owner", "security_admin", "soc_manager", "detection_engineer", "analyst", "executive_viewer", "auditor"
+  name        String
+  permissions String[]
+  isSystem    Boolean   @default(false) @map("is_system")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+  createdBy   String?   @map("created_by") @db.Uuid
+  version     Int       @default(1)
+
+  memberships Membership[]
+
+  @@unique([tenantId, key])
+  @@index([tenantId])
+  @@map("roles")
+}
+
+model Membership {
+  id        String           @id @default(uuid()) @db.Uuid
+  tenantId  String           @map("tenant_id") @db.Uuid
+  workspace Workspace        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  userId    String           @map("user_id") @db.Uuid
+  user      User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  roleId    String           @map("role_id") @db.Uuid
+  role      Role             @relation(fields: [roleId], references: [id], onDelete: Restrict)
+  status    MembershipStatus @default(ACTIVE)
+  createdAt DateTime         @default(now()) @map("created_at")
+  updatedAt DateTime         @updatedAt @map("updated_at")
+  createdBy String?          @map("created_by") @db.Uuid
+  version   Int              @default(1)
+
+  @@unique([tenantId, userId])
+  @@index([tenantId])
+  @@map("memberships")
+}
+
+enum MembershipStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+// ---------------------------------------------------------------------------
+// Integrations framework (FR-07)
+// ---------------------------------------------------------------------------
+
+model Integration {
+  id                   String            @id @default(uuid()) @db.Uuid
+  tenantId             String            @map("tenant_id") @db.Uuid
+  workspace            Workspace         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  connectorType        String            @map("connector_type") // e.g. "okta", "crowdstrike", "aws_cloudtrail"
+  name                 String
+  status               IntegrationStatus @default(PENDING)
+  healthStatus         IntegrationHealth @default(UNKNOWN) @map("health_status")
+  healthCheckedAt      DateTime?         @map("health_checked_at")
+  healthDetail         String?           @map("health_detail")
+  schemaMappingVersion Int               @default(1) @map("schema_mapping_version")
+  scopes               String[]
+  createdAt            DateTime          @default(now()) @map("created_at")
+  updatedAt            DateTime          @updatedAt @map("updated_at")
+  createdBy            String?           @map("created_by") @db.Uuid
+  version              Int               @default(1)
+
+  credentials ConnectorCredential[]
+
+  @@index([tenantId])
+  @@map("integrations")
+}
+
+enum IntegrationStatus {
+  PENDING
+  ACTIVE
+  DISABLED
+  ERROR
+}
+
+enum IntegrationHealth {
+  UNKNOWN
+  HEALTHY
+  DEGRADED
+  UNHEALTHY
+}
+
+// Never stores raw secret material — `secretRef` points at the secrets
+// service (per ADR §1 / architecture doc trust boundaries: integration
+// credentials live in a secrets service and are exchanged server-side).
+model ConnectorCredential {
+  id            String         @id @default(uuid()) @db.Uuid
+  tenantId      String         @map("tenant_id") @db.Uuid
+  integrationId String         @map("integration_id") @db.Uuid
+  integration   Integration    @relation(fields: [integrationId], references: [id], onDelete: Cascade)
+  kind          CredentialKind
+  secretRef     String         @map("secret_ref")
+  scopes        String[]
+  rotatedAt     DateTime?      @map("rotated_at")
+  expiresAt     DateTime?      @map("expires_at")
+  createdAt     DateTime       @default(now()) @map("created_at")
+  updatedAt     DateTime       @updatedAt @map("updated_at")
+  createdBy     String?        @map("created_by") @db.Uuid
+  version       Int            @default(1)
+
+  @@index([tenantId])
+  @@index([integrationId])
+  @@map("connector_credentials")
+}
+
+enum CredentialKind {
+  OAUTH2
+  API_KEY
+}
+
+// ---------------------------------------------------------------------------
+// Detection engineering (FR-03) → incident queue (FR-02)
+// ---------------------------------------------------------------------------
+
+model Rule {
+  id               String    @id @default(uuid()) @db.Uuid
+  tenantId         String    @map("tenant_id") @db.Uuid
+  workspace        Workspace @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  name             String
+  ruleType         RuleType  @map("rule_type")
+  currentVersionId String?   @unique @map("current_version_id") @db.Uuid
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+  createdBy        String?   @map("created_by") @db.Uuid
+  version          Int       @default(1)
+
+  versions       RuleVersion[] @relation("RuleToVersions")
+  currentVersion RuleVersion?  @relation("RuleCurrentVersion", fields: [currentVersionId], references: [id])
+
+  @@index([tenantId])
+  @@map("rules")
+}
+
+enum RuleType {
+  QUERY
+  THRESHOLD
+  THREAT_MATCH
+  CODE
+  AI_ASSISTED
+}
+
+// Immutable snapshot per edit — rollback is a pointer swap onto a prior
+// version, never a data rewrite (ADR §2 consequence).
+model RuleVersion {
+  id             String            @id @default(uuid()) @db.Uuid
+  tenantId       String            @map("tenant_id") @db.Uuid
+  ruleId         String            @map("rule_id") @db.Uuid
+  rule           Rule              @relation("RuleToVersions", fields: [ruleId], references: [id], onDelete: Cascade)
+  ruleForCurrent Rule?             @relation("RuleCurrentVersion")
+  sequence       Int // 1, 2, 3... per rule
+  definition     Json // query/threshold/threat-match/code/AI-assisted definition payload
+  status         RuleVersionStatus @default(DRAFT)
+  authorId       String?           @map("author_id") @db.Uuid
+  changeNote     String?           @map("change_note")
+  createdAt      DateTime          @default(now()) @map("created_at")
+
+  deployments RuleDeployment[]
+
+  @@unique([ruleId, sequence])
+  @@index([tenantId])
+  @@map("rule_versions")
+}
+
+enum RuleVersionStatus {
+  DRAFT
+  STAGED
+  ENABLED
+  ARCHIVED
+}
+
+model RuleDeployment {
+  id            String          @id @default(uuid()) @db.Uuid
+  tenantId      String          @map("tenant_id") @db.Uuid
+  ruleVersionId String          @map("rule_version_id") @db.Uuid
+  ruleVersion   RuleVersion     @relation(fields: [ruleVersionId], references: [id], onDelete: Cascade)
+  environment   String          @default("production")
+  stage         DeploymentStage @default(STAGED)
+  enabledAt     DateTime?       @map("enabled_at")
+  disabledAt    DateTime?       @map("disabled_at")
+  createdAt     DateTime        @default(now()) @map("created_at")
+  createdBy     String?         @map("created_by") @db.Uuid
+
+  signals Signal[]
+
+  @@index([tenantId])
+  @@index([ruleVersionId])
+  @@map("rule_deployments")
+}
+
+enum DeploymentStage {
+  DRAFT
+  STAGED
+  ENABLED
+  ROLLED_BACK
+}
+
+// Raw match emitted by a RuleDeployment, pre-correlation.
+model Signal {
+  id               String         @id @default(uuid()) @db.Uuid
+  tenantId         String         @map("tenant_id") @db.Uuid
+  ruleDeploymentId String         @map("rule_deployment_id") @db.Uuid
+  ruleDeployment   RuleDeployment @relation(fields: [ruleDeploymentId], references: [id], onDelete: Cascade)
+  incidentId       String?        @map("incident_id") @db.Uuid
+  incident         Incident?      @relation(fields: [incidentId], references: [id])
+  // Correlation dedupe key: signals with the same (tenantId, dedupeKey) inside
+  // the correlation window merge into one incident instead of creating a new one.
+  dedupeKey        String         @map("dedupe_key")
+  severity         Severity       @default(MEDIUM)
+  confidence       Int            @default(50)
+  payload          Json
+  occurredAt       DateTime       @map("occurred_at")
+  createdAt        DateTime       @default(now()) @map("created_at")
+
+  @@index([tenantId])
+  @@index([tenantId, dedupeKey, occurredAt])
+  @@index([ruleDeploymentId])
+  @@map("signals")
+}
+
+enum Severity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+model Incident {
+  id                       String         @id @default(uuid()) @db.Uuid
+  tenantId                 String         @map("tenant_id") @db.Uuid
+  workspace                Workspace      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  title                    String
+  status                   IncidentStatus @default(OPEN)
+  severity                 Severity       @default(MEDIUM)
+  confidence               Int            @default(50)
+  source                   String // originating connector/rule type label
+  assigneeId               String?        @map("assignee_id") @db.Uuid
+  // Correlation window (minutes) used when this incident was opened; new
+  // signals sharing a dedupeKey inside this window merge in instead of
+  // opening a new incident.
+  correlationWindowMinutes Int            @default(15) @map("correlation_window_minutes")
+  dedupeKey                String         @map("dedupe_key")
+  entities                 Json           @default("[]")
+  evidenceRefs             Json           @default("[]") @map("evidence_refs")
+  notes                    Json           @default("[]")
+  resolvedAt               DateTime?      @map("resolved_at")
+  reopenedCount            Int            @default(0) @map("reopened_count")
+  createdAt                DateTime       @default(now()) @map("created_at")
+  updatedAt                DateTime       @updatedAt @map("updated_at")
+  createdBy                String?        @map("created_by") @db.Uuid
+  version                  Int            @default(1)
+
+  signals Signal[]
+
+  @@index([tenantId])
+  @@index([tenantId, dedupeKey])
+  @@index([tenantId, status])
+  @@map("incidents")
+}
+
+enum IncidentStatus {
+  OPEN
+  INVESTIGATING
+  CONTAINED
+  RESOLVED
+}
+
+// ---------------------------------------------------------------------------
+// Audit (FR-08) — append-only, no updated_at/version; the app DB role has
+// no UPDATE/DELETE grant on this table (see migration
+// 20260101000000_rls_and_audit_grants).
+// ---------------------------------------------------------------------------
+
+model AuditEvent {
+  id         String    @id @default(uuid()) @db.Uuid
+  tenantId   String    @map("tenant_id") @db.Uuid
+  workspace  Workspace @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  actorId    String?   @map("actor_id") @db.Uuid
+  actorType  String    @default("user") @map("actor_type")
+  action     String // e.g. "incident.status_changed", "rule.version_created", "integration.credential_rotated"
+  targetType String    @map("target_type")
+  targetId   String?   @map("target_id") @db.Uuid
+  payloadRef Json?     @map("payload_ref")
+  occurredAt DateTime  @default(now()) @map("occurred_at")
+
+  @@index([tenantId, occurredAt])
+  @@index([tenantId, targetType, targetId])
+  @@map("audit_events")
+}
+
+// Backs the `Idempotency-Key` contract on every write endpoint (architecture
+// doc §9): a repeated request with the same tenant + key + method + path
+// returns the original response instead of re-executing the mutation.
+model IdempotencyKey {
+  id             String   @id @default(uuid()) @db.Uuid
+  tenantId       String   @map("tenant_id") @db.Uuid
+  key            String
+  method         String
+  path           String
+  requestHash    String   @map("request_hash")
+  responseStatus Int      @map("response_status")
+  responseBody   Json     @map("response_body")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  @@unique([tenantId, key])
+  @@map("idempotency_keys")
+}
