@@ -1,26 +1,92 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
+/*
+ * Maxpertise design tokens (MAX-5 design spec). Dark-first theme with a
+ * light theme as a first-class alternate — same tokens, inverted values,
+ * not a separate palette. `.dark`/`.light` on <html> picks the variant;
+ * default (no class) falls back to dark since that's the SOC-primary mode.
+ */
+:root,
+.dark {
+  --bg-canvas: #0b0e14;
+  --bg-surface: #131722;
+  --bg-surface-raised: #1a1f2e;
+  --border-default: #242b3d;
+  --text-primary: #e7eaf0;
+  --text-secondary: #9ba4b5;
+  --brand-primary: #5c7cff;
+  --severity-critical: #f2536e;
+  --severity-high: #f58a4b;
+  --severity-medium: #e5b93b;
+  --severity-low: #5c9ce8;
+  --severity-info: #9ba4b5;
+  --status-success: #3fc97b;
+  --status-warning: #e5b93b;
+  --status-error: #f2536e;
+  --scrim: rgba(11, 14, 20, 0.6);
+}
+
+.light {
+  --bg-canvas: #f7f8fa;
+  --bg-surface: #ffffff;
+  --bg-surface-raised: #ffffff;
+  --border-default: #e2e5ea;
+  --text-primary: #111827;
+  --text-secondary: #5b6472;
+  --brand-primary: #3b5bff;
+  --severity-critical: #d6274a;
+  --severity-high: #e0692b;
+  --severity-medium: #c79a1e;
+  --severity-low: #3d7dd1;
+  --severity-info: #5b6472;
+  --status-success: #1f9254;
+  --status-warning: #c79a1e;
+  --status-error: #d6274a;
+  --scrim: rgba(17, 24, 39, 0.4);
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
+  --color-canvas: var(--bg-canvas);
+  --color-surface: var(--bg-surface);
+  --color-surface-raised: var(--bg-surface-raised);
+  --color-border-default: var(--border-default);
+  --color-text-primary: var(--text-primary);
+  --color-text-secondary: var(--text-secondary);
+  --color-brand-primary: var(--brand-primary);
+  --color-severity-critical: var(--severity-critical);
+  --color-severity-high: var(--severity-high);
+  --color-severity-medium: var(--severity-medium);
+  --color-severity-low: var(--severity-low);
+  --color-severity-info: var(--severity-info);
+  --color-status-success: var(--status-success);
+  --color-status-warning: var(--status-warning);
+  --color-status-error: var(--status-error);
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+body {
+  background: var(--bg-canvas);
+  color: var(--text-primary);
 }
 
-body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+* {
+  border-color: var(--border-default);
+}
+
+:focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
