@@ -45,6 +45,10 @@ Every tenant-scoped repository call takes an explicit `SecurityContext` (`src/li
 
 **Important:** never query an RLS-protected table through the bare `prisma` export in `src/lib/db.ts` — always go through `withTenant(tenantId, ...)`. See the warning comment on `withTenant` for why (a Postgres placeholder GUC reverts to `''`, not NULL, after its owning transaction commits, so a stray unscoped query on a reused pooled connection throws instead of just seeing zero rows).
 
+## Docker / CI / observability
+
+`docker compose up --build` runs the full stack (app + an isolated ephemeral Postgres, migrated and seeded with synthetic demo data) in containers, matching what CI's preview smoke test and the production `Dockerfile` both build. See `docs/deployment.md` for the CI/CD pipeline, preview-environment behavior, and the OpenTelemetry/Grafana observability baseline (`docker compose --profile observability up`).
+
 ## Known Phase 1 gaps (tracked, not silent)
 
 - No cross-workspace switching within a session (`User.defaultWorkspaceId` — see schema comment); a user with multiple workspace memberships would need this as a follow-up.

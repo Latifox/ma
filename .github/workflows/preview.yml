@@ -1,0 +1,50 @@
+name: Preview environment smoke test
+
+# Boots the full docker-compose stack (app + an isolated, ephemeral Postgres,
+# migrated and seeded with synthetic-only data — see prisma/seed.ts) exactly
+# as a preview environment would, then verifies the container actually comes
+# up healthy end-to-end. This is a self-contained smoke gate on every PR; it
+# does not publish a reachable preview URL. Wiring this to a real per-PR
+# preview URL needs a hosting target decision (Vercel/Fly/ECS/other) and
+# platform credentials as GitHub secrets — that's a human call, tracked in
+# docs/deployment.md, not something this workflow can provision on its own.
+on:
+  pull_request:
+
+concurrency:
+  group: preview-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and start the stack
+        run: docker compose up --build -d
+
+      - name: Wait for the app container to report healthy
+        run: |
+          for i in $(seq 1 30); do
+            status=$(docker inspect --format='{{.State.Health.Status}}' ma-app-1 2>/dev/null || echo "starting")
+            if [ "$status" = "healthy" ]; then
+              echo "App is healthy."
+              exit 0
+            fi
+            echo "Waiting for app health ($i/30, status=$status)..."
+            sleep 5
+          done
+          echo "App never became healthy."
+          exit 1
+
+      - name: Smoke-test the health endpoint from the host
+        run: curl -sf http://localhost:3000/api/health
+
+      - name: Dump logs on failure
+        if: failure()
+        run: docker compose logs
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v
